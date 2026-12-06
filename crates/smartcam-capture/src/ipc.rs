@@ -222,6 +222,7 @@ impl Drop for RestrictedSecurityDescriptor {
 
 #[cfg(windows)]
 unsafe fn open_cross_session_backing_file(
+    backing_path: &std::path::Path,
     p_sa: *const SECURITY_ATTRIBUTES,
     p_sd: *const core::ffi::c_void,
     write_access: bool,
@@ -239,13 +240,14 @@ unsafe fn open_cross_session_backing_file(
     const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
     let _ = std::fs::remove_file(LEGACY_PUBLIC_BACKING_PATH);
-    let backing_path = cross_session_backing_path();
     if write_access {
         if let Some(parent) = backing_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        // Best-effort unlink of any stale file before creating so new SECURITY_ATTRIBUTES apply cleanly
-        let _ = std::fs::remove_file(&backing_path);
+        // Never unlink the file here: the other side may have it mapped already (FrameServer keeps
+        // its stream while the app restarts, and can start first). Windows lets a mapped file be
+        // deleted, and OPEN_ALWAYS would then create a new file the two sides no longer share.
+        // An existing file gets the restricted DACL again through SetKernelObjectSecurity below.
     }
 
     let wide_path: Vec<u16> = backing_path
@@ -364,10 +366,20 @@ impl SharedFrameIpc {
                     // Fallback for Windows 11 FrameServer running in Session 0 (where Session 1's Local\ is isolated):
                     // map the restricted backing file in %PROGRAMDATA%\SmartCam so Session 0 (LOCAL SERVICE)
                     // and the interactive user share the exact same physical RAM pages without exposing frames to other users.
-                    let mut hfile = open_cross_session_backing_file(p_sa, p_sd, true);
+                    let mut hfile = open_cross_session_backing_file(
+                        &cross_session_backing_path(),
+                        p_sa,
+                        p_sd,
+                        true,
+                    );
                     let mut file_ro = false;
                     if hfile == INVALID_HANDLE_VALUE || hfile.0.is_null() {
-                        hfile = open_cross_session_backing_file(p_sa, p_sd, false);
+                        hfile = open_cross_session_backing_file(
+                            &cross_session_backing_path(),
+                            p_sa,
+                            p_sd,
+                            false,
+                        );
                         file_ro = true;
                     }
                     if hfile != INVALID_HANDLE_VALUE && !hfile.0.is_null() {
@@ -392,7 +404,12 @@ impl SharedFrameIpc {
                 }
             } else {
                 let backing_hfile = if use_backing_file {
-                    let hf = open_cross_session_backing_file(p_sa, p_sd, true);
+                    let hf = open_cross_session_backing_file(
+                        &cross_session_backing_path(),
+                        p_sa,
+                        p_sd,
+                        true,
+                    );
                     if hf != INVALID_HANDLE_VALUE && !hf.0.is_null() {
                         hf
                     } else {
@@ -930,6 +947,77 @@ mod tests {
             assert_eq!(
                 slice, &[0u8; 64],
                 "pixel payload in shared mapping must be zeroed on producer close"
+            );
+        }
+    }
+
+    /// Opens and maps the cross-session backing file the way `open_or_create` does when the
+    /// `Local\` mapping is out of reach (the FrameServer consumer in Session 0).
+    #[cfg(windows)]
+    fn map_backing_file(path: &std::path::Path, bytes: usize) -> (HANDLE, *mut u8) {
+        unsafe {
+            let sd = RestrictedSecurityDescriptor::new().expect("SDDL descriptor must parse");
+            let sa = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd.p_sd,
+                bInheritHandle: false.into(),
+            };
+            let hfile = open_cross_session_backing_file(path, &sa, sd.p_sd, true);
+            assert!(
+                hfile != INVALID_HANDLE_VALUE && !hfile.0.is_null(),
+                "open {path:?}"
+            );
+            let mapping = CreateFileMappingW(
+                hfile,
+                Some(&sa),
+                PAGE_READWRITE,
+                0,
+                bytes as u32,
+                PCWSTR::null(),
+            )
+            .expect("map the backing file");
+            let _ = CloseHandle(hfile);
+            let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
+            assert!(!view.Value.is_null(), "map a view of the backing file");
+            (mapping, view.Value as *mut u8)
+        }
+    }
+
+    #[cfg(windows)]
+    fn unmap_backing_file((mapping, view): (HANDLE, *mut u8)) {
+        unsafe {
+            let _ = UnmapViewOfFile(windows::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: view as *mut core::ffi::c_void,
+            });
+            let _ = CloseHandle(mapping);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_second_open_of_the_backing_file_shares_the_first_ones_pages() {
+        // The producer (the app) and the FrameServer consumer both open the backing file with
+        // write access, in either order, and while the other one still has it mapped: the app
+        // can restart while FrameServer keeps the stream, and FrameServer can start first.
+        let dir = std::env::temp_dir().join(format!("SmartCam_TestBacking_{}", std::process::id()));
+        let path = dir.join("SmartCam_MF_SharedFrame_v1.ipc");
+        let first = map_backing_file(&path, 4096);
+        let second = map_backing_file(&path, 4096);
+        unsafe {
+            std::ptr::write_bytes(first.1, 0xA5, 64);
+            let seen = std::slice::from_raw_parts(second.1, 64).to_vec();
+            std::ptr::write_bytes(second.1, 0x3C, 64);
+            let seen_back = std::slice::from_raw_parts(first.1, 64).to_vec();
+            unmap_backing_file(first);
+            unmap_backing_file(second);
+            let _ = std::fs::remove_dir_all(&dir);
+            assert_eq!(
+                seen, [0xA5u8; 64],
+                "the second opener must see the first one's frame"
+            );
+            assert_eq!(
+                seen_back, [0x3Cu8; 64],
+                "the first opener must see the second one's frame"
             );
         }
     }
