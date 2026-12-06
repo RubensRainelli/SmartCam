@@ -19,14 +19,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use smartcam_capture::{
-    enumerate_camera_devices, CameraCaptureConfig, CameraSource, VirtualCameraSink,
-    VirtualCameraSinkConfig,
+    enumerate_camera_devices, CameraCaptureConfig, CameraDeviceInfo, CameraSource,
+    VirtualCameraSink, VirtualCameraSinkConfig,
 };
-use smartcam_engine::{
-    resolve_aspect_ratio, AspectRatioMode, CropStrategy, SimdTier, SmartCamEngine,
-};
+use smartcam_engine::{CropStrategy, SimdTier, SmartCamEngine};
 
-use crate::config::{resolve_repo_root, SmartCamConfig};
+use crate::config::{resolve_aspect_ratio_pair, resolve_repo_root, SmartCamConfig};
 use crate::pefl_guard::check_pefl_cli;
 
 #[cfg(target_os = "linux")]
@@ -38,6 +36,29 @@ type PlatformSink = smartcam_capture::V4l2VirtualCameraSink;
 type PlatformCamera = smartcam_capture::CmioCameraCapture;
 #[cfg(target_os = "macos")]
 type PlatformSink = smartcam_capture::CmioVirtualCameraSink;
+
+/// Camera the app opens, with the Windows app's rule (`diagnostics::select_best_default_camera_index`):
+/// the configured camera when it is listed and not infrared, else the first RGB camera, else the
+/// first camera. With no camera listed, the configured index is kept.
+fn select_camera_index(cameras: &[CameraDeviceInfo], configured: u32) -> u32 {
+    if cameras
+        .iter()
+        .any(|c| c.index == configured && !c.is_infrared)
+    {
+        return configured;
+    }
+    cameras
+        .iter()
+        .find(|c| !c.is_infrared)
+        .or_else(|| cameras.first())
+        .map_or(configured, |c| c.index)
+}
+
+/// Aspect ratio of the crop for `framing_output.aspect_ratio` and a source frame, the same as the
+/// Windows app: "native", "custom" and unknown values keep the source's own ratio.
+fn crop_aspect(aspect_ratio: &str, src_w: u32, src_h: u32) -> (u32, u32) {
+    resolve_aspect_ratio_pair(aspect_ratio.trim(), src_w, src_h)
+}
 
 pub fn run_linux_main() {
     let repo_root = resolve_repo_root();
@@ -88,8 +109,6 @@ pub fn run_linux_main() {
     println!("  SIMD Backend : {}", simd_name);
     println!("  Cameras      : {} detected", cameras.len());
 
-    let mut selected_cam = cfg.camera_input.device_index;
-    let mut found_rgb = false;
     for dev in &cameras {
         println!(
             "    [{}] {} ({}) {}",
@@ -98,11 +117,8 @@ pub fn run_linux_main() {
             dev.symbolic_link,
             if dev.is_infrared { "[IR]" } else { "[RGB]" }
         );
-        if !found_rgb && !dev.is_infrared {
-            selected_cam = dev.index;
-            found_rgb = true;
-        }
     }
+    let selected_cam = select_camera_index(&cameras, cfg.camera_input.device_index);
     println!("============================================================");
 
     if status_only {
@@ -115,13 +131,6 @@ pub fn run_linux_main() {
     let out_h = cfg.framing_output.output_height.max(480);
     let fps = cfg.camera_input.fps.max(15);
 
-    let aspect_mode = match cfg.framing_output.aspect_ratio.trim() {
-        "16:9" => AspectRatioMode::Ratio16x9,
-        "1:1" => AspectRatioMode::Ratio1x1,
-        "9:16" => AspectRatioMode::Ratio9x16,
-        "native" => AspectRatioMode::Native,
-        _ => AspectRatioMode::Ratio4x3,
-    };
     let crop_strategy = if cfg
         .framing_output
         .crop_strategy
@@ -178,7 +187,7 @@ pub fn run_linux_main() {
             raw_buf.resize(needed_raw, 0);
         }
 
-        let (aspect_w, aspect_h) = resolve_aspect_ratio(aspect_mode, rw, rh, 4, 3);
+        let (aspect_w, aspect_h) = crop_aspect(&cfg.framing_output.aspect_ratio, rw, rh);
 
         engine.crop_scale_bgra(
             &raw_buf,
@@ -274,4 +283,63 @@ pub fn run_linux_main() {
 
     camera.close();
     sink.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cam(index: u32, is_infrared: bool) -> CameraDeviceInfo {
+        CameraDeviceInfo {
+            index,
+            friendly_name: format!("cam{index}"),
+            symbolic_link: format!("/dev/video{index}"),
+            is_infrared,
+        }
+    }
+
+    #[test]
+    fn select_camera_index_keeps_the_configured_rgb_camera() {
+        // Same rule as the Windows app (diagnostics::select_best_default_camera_index).
+        let cameras = [cam(0, false), cam(1, true), cam(2, false)];
+        assert_eq!(select_camera_index(&cameras, 2), 2, "configured RGB camera");
+        assert_eq!(
+            select_camera_index(&cameras, 1),
+            0,
+            "configured IR camera: first RGB"
+        );
+        assert_eq!(
+            select_camera_index(&cameras, 7),
+            0,
+            "configured camera missing: first RGB"
+        );
+        let ir_first = [cam(0, true), cam(1, false)];
+        assert_eq!(
+            select_camera_index(&ir_first, 0),
+            1,
+            "IR sensor listed first: first RGB"
+        );
+        assert_eq!(
+            select_camera_index(&[cam(3, true)], 0),
+            3,
+            "only IR cameras: the first one"
+        );
+        assert_eq!(
+            select_camera_index(&[], 4),
+            4,
+            "no camera listed: keep the configured index"
+        );
+    }
+
+    #[test]
+    fn crop_aspect_matches_the_windows_app() {
+        // The Windows app crops with config::resolve_aspect_ratio_pair.
+        for ar in ["16:9", "4:3", "1:1", "9:16", "native", "custom", ""] {
+            assert_eq!(
+                crop_aspect(ar, 1280, 720),
+                crate::config::resolve_aspect_ratio_pair(ar, 1280, 720),
+                "aspect_ratio {ar:?}"
+            );
+        }
+    }
 }
